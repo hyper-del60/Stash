@@ -126,6 +126,13 @@ ul{list-style:none;margin:0;padding:0}
   </div>
 </main>
 
+<!-- Waiting for owner approval -->
+<main id="pending" hidden>
+  <h1>Waiting for approval.</h1>
+  <p class="sub">Your account is created. The owner has to approve it before you can upload or see any files.</p>
+  <button class="btn" id="recheck" type="button">Check again</button>
+</main>
+
 <!-- Upload area -->
 <main id="app" hidden>
   <button class="drop" id="drop" type="button">
@@ -140,6 +147,15 @@ ul{list-style:none;margin:0;padding:0}
     <small id="total"></small>
   </div>
   <ul class="files" id="files"></ul>
+
+  <section id="admin" hidden>
+    <div class="listhead"><h2>People</h2><small id="pcount"></small></div>
+    <ul class="files" id="people"></ul>
+  </section>
+  <section id="viewer" hidden>
+    <div class="listhead"><h2 id="vtitle"></h2><small id="vtotal"></small></div>
+    <ul class="files" id="vfiles"></ul>
+  </section>
 </main>
 
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
@@ -192,17 +208,64 @@ $("authForm").onsubmit = async e => {
 };
 $("logout").onclick = () => sb.auth.signOut();
 
+let profile = null;
 function render(signedIn){
+  const ok = signedIn && profile && (profile.approved || profile.is_admin);
   $("auth").hidden = signedIn;
-  $("app").hidden = !signedIn;
+  $("pending").hidden = !(signedIn && !ok);
+  $("app").hidden = !ok;
+  $("admin").hidden = !(ok && profile.is_admin);
+  $("viewer").hidden = true;
   $("who").hidden = !signedIn;
   $("whoEmail").textContent = signedIn ? user.email : "";
 }
+async function enter(){
+  const { data } = await sb.from("profiles").select("approved,is_admin").eq("id", user.id).maybeSingle();
+  profile = data || { approved: false, is_admin: false };
+  render(true);
+  if (profile.approved || profile.is_admin){
+    loadFiles();
+    if (profile.is_admin) loadPeople();
+  }
+}
+$("recheck").onclick = () => enter();
 if (sb) sb.auth.onAuthStateChange((_evt, session) => {
   user = session ? session.user : null;
-  render(!!user);
-  if (user) setTimeout(loadFiles, 0);
+  if (user){ $("auth").hidden = true; setTimeout(enter, 0); }
+  else { profile = null; render(false); }
 });
+
+/* ---- owner: approve or revoke people, view their files ---- */
+async function loadPeople(){
+  const ul = $("people");
+  const { data, error } = await sb.from("profiles").select("id,email,approved").order("email");
+  ul.textContent = "";
+  if (error){ ul.innerHTML = '<li class="empty"></li>'; ul.firstChild.textContent = error.message; return; }
+  const others = data.filter(p => p.id !== user.id);
+  $("pcount").textContent = others.filter(p => !p.approved).length + " waiting";
+  if (!others.length){ ul.innerHTML = '<li class="empty">No one else has signed up yet.</li>'; return; }
+  for (const p of others){
+    const li = document.createElement("li"); li.className = "f";
+    li.innerHTML = '<div class="info"><div class="nm"></div><div class="meta"></div></div>' +
+      '<button class="btn ghost small" type="button">Files</button><button class="btn small" type="button"></button>';
+    li.querySelector(".nm").textContent = p.email;
+    li.querySelector(".meta").textContent = p.approved ? "Has access" : "Waiting for approval";
+    const [fb, tb] = li.querySelectorAll("button");
+    tb.textContent = p.approved ? "Revoke" : "Approve";
+    if (p.approved) tb.className = "btn ghost small danger";
+    fb.onclick = () => {
+      $("vtitle").textContent = "Files of " + p.email;
+      $("viewer").hidden = false;
+      loadFiles(p.id, $("vfiles"), $("vtotal"));
+      $("viewer").scrollIntoView({ behavior: "smooth" });
+    };
+    tb.onclick = async () => {
+      const { error: e } = await sb.from("profiles").update({ approved: !p.approved }).eq("id", p.id);
+      e ? alert(e.message) : loadPeople();
+    };
+    ul.appendChild(li);
+  }
+}
 
 /* ---- upload ---- */
 const drop = $("drop"), picker = $("picker");
@@ -236,13 +299,12 @@ async function upload(files){
 }
 
 /* ---- list, download, delete ---- */
-async function loadFiles(){
-  const ul = $("files");
-  const { data, error } = await sb.storage.from(BUCKET).list(user.id, { limit: 500, sortBy: { column: "created_at", order: "desc" } });
+async function loadFiles(uid = user.id, ul = $("files"), totalEl = $("total")){
+  const { data, error } = await sb.storage.from(BUCKET).list(uid, { limit: 500, sortBy: { column: "created_at", order: "desc" } });
   ul.textContent = "";
   if (error){ ul.innerHTML = '<li class="empty"></li>'; ul.firstChild.textContent = "Could not load files: " + error.message; return; }
   const items = (data || []).filter(x => x.name && x.id);
-  $("total").textContent = items.length ? `${items.length} file${items.length > 1 ? "s" : ""}, ${fmt(items.reduce((s, x) => s + ((x.metadata && x.metadata.size) || 0), 0))}` : "";
+  totalEl.textContent = items.length ? `${items.length} file${items.length > 1 ? "s" : ""}, ${fmt(items.reduce((s, x) => s + ((x.metadata && x.metadata.size) || 0), 0))}` : "";
   if (!items.length){ ul.innerHTML = '<li class="empty">No files yet. Drop your first file above.</li>'; return; }
   for (const it of items){
     const shown = it.name.replace(/^\d+-/, "");
@@ -254,18 +316,19 @@ async function loadFiles(){
     li.querySelector(".meta").textContent = fmt((it.metadata && it.metadata.size) || 0) + " – " + new Date(it.created_at).toLocaleDateString();
     const [dl, del] = li.querySelectorAll("button");
     dl.onclick = async () => {
-      const { data: s, error: e } = await sb.storage.from(BUCKET).createSignedUrl(`${user.id}/${it.name}`, 60, { download: shown });
+      const { data: s, error: e } = await sb.storage.from(BUCKET).createSignedUrl(`${uid}/${it.name}`, 60, { download: shown });
       if (e) return alert(e.message);
       location.assign(s.signedUrl);
     };
     del.onclick = async () => {
       if (!confirm(`Delete “${shown}”?`)) return;
-      const { error: e } = await sb.storage.from(BUCKET).remove([`${user.id}/${it.name}`]);
-      e ? alert(e.message) : loadFiles();
+      const { error: e } = await sb.storage.from(BUCKET).remove([`${uid}/${it.name}`]);
+      e ? alert(e.message) : loadFiles(uid, ul, totalEl);
     };
     ul.appendChild(li);
   }
 }
 </script>
 </body>
-</html>
+  </html>
+  
